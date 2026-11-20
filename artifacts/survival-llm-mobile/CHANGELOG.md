@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.5
+
+Setup downloads keep going when the app is not on screen. While a model or
+library is downloading, the app now runs an Android foreground service, so
+Android no longer stops the transfer when you switch apps, lock the screen or
+answer a call; it carries on in the background until it is done. A progress
+notification shows what is happening, and setup no longer tells you to keep
+the app open.
+
 ## 0.1.4
 
 Much faster, more reliable setup downloads, with progress that explains

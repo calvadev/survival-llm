@@ -9,9 +9,10 @@ dist/
 web-build/
 expo-env.d.ts
 
-# Native
-ios/
-android/
+# Native (the prebuilt android/ios projects at the app root; anchored so the
+# local Expo module's android sources under modules/ are tracked)
+/ios/
+/android/
 *.orig.*
 *.jks
 *.p8

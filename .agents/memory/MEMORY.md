@@ -11,4 +11,6 @@
 - [Running a publish from this workspace](running-a-publish.md) — keep_alive: true or a workspace sleep kills the pipeline mid-build; recreate $HOME symlinks after any restart.
 - [Zapstore first-publish certificate proof](zapstore-proof-flow.md) — proof_required means run the interactive zsp wizard; its final approval is an HTTP POST to its preview server, not a terminal answer.
 - [Expo preview screenshots come back black at first](expo-preview-screenshots.md) — retake until the body renders; fresh chat route renders blank on web (empty inverted FlatList).
+- [Android background downloads](android-background-downloads.md) — a foreground service alone doesn't keep JS timers running when backgrounded; a headless JS task does (and holds the wake lock).
+
 - [Android version stamping](android-version-stamping.md) — android/ is gitignored prebuild output; app.json is the single version source, publish.sh stamps Gradle and derives versionCode from semver.

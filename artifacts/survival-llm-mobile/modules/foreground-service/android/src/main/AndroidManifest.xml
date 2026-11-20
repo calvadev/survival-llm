@@ -1,0 +1,20 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- The service Android keeps running while a download is in progress. -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+  <!-- The partial wake lock that keeps the CPU awake during a screen-off download. -->
+  <uses-permission android:name="android.permission.WAKE_LOCK" />
+  <!-- Lets the progress notification be shown on Android 13+. The service runs
+       without it; the notification is simply hidden. -->
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+  <application>
+    <!-- stopWithTask="false" so swiping the app off the recents list does not
+         cut a transfer short; the service ends when the download does. -->
+    <service
+      android:name="com.calvadev.survivalllm.foregroundservice.DownloadForegroundService"
+      android:exported="false"
+      android:stopWithTask="false"
+      android:foregroundServiceType="dataSync" />
+  </application>
+</manifest>

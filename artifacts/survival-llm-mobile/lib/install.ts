@@ -11,6 +11,12 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { File } from 'expo-file-system';
 import { Unzip, UnzipInflate } from 'fflate';
+import { AppRegistry, Platform } from 'react-native';
+import {
+  startDownloadService,
+  stopDownloadService,
+  updateDownloadService,
+} from '@/modules/foreground-service';
 import { ModelInfo, PackInfo } from './catalog';
 import { downloadFile, pauseTransfer, TransferProgress } from './download';
 import {
@@ -53,6 +59,86 @@ const listeners = new Set<Listener>();
 function emit(job: Job) {
   jobs.set(job.key, job);
   for (const l of listeners) l(job);
+  syncDownloadService();
+}
+
+/**
+ * The stages that must keep running even if the app is not on screen: the
+ * transfer, the checksum check and the unpack all take real time on a
+ * multi-gigabyte file, and all three run in JavaScript on this thread.
+ */
+const SERVICE_STAGES: JobStatus[] = ['downloading', 'verifying', 'unpacking'];
+const SERVICE_REFRESH_MS = 2000;
+let serviceRunning = false;
+let serviceUpdatedAt = 0;
+
+/** What the download notification should say, or null when nothing is running. */
+function serviceSummary(): { title: string; text: string } | null {
+  const running = [...jobs.values()].filter((j) => SERVICE_STAGES.includes(j.status));
+  if (running.length === 0) return null;
+  // The library bar leads setup, so keep showing it while both run.
+  const job = running.find((j) => j.key.startsWith('library:')) ?? running[0];
+  const stage = job.status === 'verifying' ? 'Checking' : job.status === 'unpacking' ? 'Unpacking' : 'Downloading';
+  const pct = job.total ? Math.min(100, Math.round((job.completed / job.total) * 100)) : 0;
+  const text = job.total ? `${stage} ${job.label} · ${pct}%` : `${stage} ${job.label}`;
+  return { title: 'Survival LLM', text };
+}
+
+/**
+ * Keep an Android foreground service running exactly while a download is in
+ * progress, so Android cannot kill the app — and with it this download — when
+ * the screen goes off or the person switches apps. On other platforms, and in
+ * the web preview, the calls are no-ops.
+ */
+function syncDownloadService() {
+  const summary = serviceSummary();
+  if (!summary) {
+    if (serviceRunning) {
+      serviceRunning = false;
+      stopDownloadService();
+    }
+    return;
+  }
+  if (!serviceRunning) {
+    serviceRunning = true;
+    serviceUpdatedAt = Date.now();
+    startDownloadService(summary.title, summary.text);
+    return;
+  }
+  // The notification is a heartbeat, not a progress bar: refresh it a couple of
+  // times a minute rather than on every progress tick.
+  if (Date.now() - serviceUpdatedAt >= SERVICE_REFRESH_MS) {
+    serviceUpdatedAt = Date.now();
+    updateDownloadService(summary.title, summary.text);
+  }
+}
+
+/**
+ * The headless JS task the Android foreground service runs (see
+ * modules/foreground-service). It stays pending as long as any download is
+ * running, and that is what makes background execution work: React Native stops
+ * dispatching JavaScript timers when the app is backgrounded *unless* a headless
+ * task is active, and the download engine depends on timers for its stall
+ * watchdogs, its retry backoff, and the deliberate yields while hashing and
+ * unpacking. The task key must match TASK_KEY on the Android service.
+ */
+const HEADLESS_TASK_KEY = 'SurvivalLLMDownloads';
+/** A hard ceiling, so a wedged download cannot hold the CPU awake forever. */
+const HEADLESS_TASK_MAX_MS = 6 * 60 * 60 * 1000;
+
+async function keepDownloadsAlive(): Promise<void> {
+  const deadline = Date.now() + HEADLESS_TASK_MAX_MS;
+  while (Date.now() < deadline) {
+    const running = [...jobs.values()].some((j) => SERVICE_STAGES.includes(j.status));
+    if (!running) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+  }
+}
+
+// react-native-web has no headless tasks; skip it there so the preview is
+// unaffected. On Android this registers the task the service starts.
+if (Platform.OS !== 'web' && typeof AppRegistry.registerHeadlessTask === 'function') {
+  AppRegistry.registerHeadlessTask(HEADLESS_TASK_KEY, () => keepDownloadsAlive);
 }
 
 export function subscribe(listener: Listener): () => void {

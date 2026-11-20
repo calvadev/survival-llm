@@ -5,6 +5,7 @@
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { AppState as NativeAppState } from 'react-native';
 import { MODELS, PackInfo } from './catalog';
 import {
   chatTurn,
@@ -133,6 +134,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       next[idx] = job;
       return next;
     }));
+    // A download can keep running while the app is in the background (see
+    // lib/install): on return, resync the bars with the engine's real state so
+    // the screen shows where the transfer actually is, not where it last painted.
+    const appState = NativeAppState.addEventListener('change', (state) => {
+      if (state === 'active') setJobs(currentJobs());
+    });
     (async () => {
       await refresh();
       try {
@@ -141,7 +148,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       } catch {}
       setLoading(false);
     })();
-    return unsub;
+    return () => {
+      unsub();
+      appState.remove();
+    };
   }, [refresh]);
 
   const persistChat = useCallback((msgs: ChatMessage[]) => {

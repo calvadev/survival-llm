@@ -9,6 +9,7 @@ import { useColors } from '@/hooks/useColors';
 import { FALLBACK_PACKS, fetchPacks, MODELS, PackInfo } from '@/lib/catalog';
 import { duration, gb, rate } from '@/lib/fsutil';
 import { Job } from '@/lib/install';
+import { backgroundDownloadsSupported } from '@/modules/foreground-service';
 import { useApp } from '@/lib/state';
 
 function Option({
@@ -244,7 +245,9 @@ export default function SetupScreen() {
         </Pressable>
       )}
       <Text style={{ color: colors.mutedForeground, fontSize: 13, marginTop: 12, lineHeight: 19 }}>
-        Keep the app open while it downloads. Everything is saved on this phone; nothing about you is sent anywhere.
+        {backgroundDownloadsSupported
+          ? 'You can switch apps or lock the screen while it downloads — it keeps going, and picks up where it left off if it does stop. Everything is saved on this phone; nothing about you is sent anywhere.'
+          : 'Keep the app open while it downloads. Everything is saved on this phone; nothing about you is sent anywhere.'}
       </Text>
     </ScrollView>
   );
