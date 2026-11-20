@@ -127,9 +127,9 @@ export default function SetupScreen() {
   const done = !needLibrary && !needModel;
 
   // What this setup needs on disk at its peak, and whether the phone has room.
-  // The figure must cover the library parts, the model, and the unpacked library
-  // (the parts stay while it unpacks), so a person is told up front instead of an
-  // hour into a transfer that then fails for want of space.
+  // The pack's parts are freed as the unpacker reads past them, so the figure is
+  // the unpacked library plus the model — told up front instead of an hour into
+  // a transfer that then fails for want of space.
   const needed = setupSpaceNeeded({
     pack: needLibrary ? pack : null,
     model: needModel ? model ?? null : null,

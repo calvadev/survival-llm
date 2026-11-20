@@ -209,15 +209,16 @@ export function freeDiskBytes(): number | null {
 }
 
 /**
- * The most space a chosen setup occupies at once: the library parts, the model,
- * and the unpacked library. The parts stay on disk while the pack unpacks the
- * library beside them, and the model is written in full before it is moved into
- * place — so the download sizes alone understate what the phone must have free.
+ * The most space a chosen setup occupies at once: the unpacked library and the
+ * model. The pack's parts are deleted as the unpacker reads past them (see
+ * `unpack`), so they never sit beside the whole unpacked library — the peak is
+ * the unpacked library (the pack's install_bytes, which already accounts for
+ * freeing parts as they unpack) plus the model, which is written in full before
+ * it is moved into place.
  */
 export function setupSpaceNeeded(opts: { pack?: PackInfo | null; model?: ModelInfo | null }): number {
-  const parts = opts.pack ? opts.pack.parts.reduce((a, p) => a + p.bytes, 0) : 0;
   const unpacked = opts.pack ? Math.max(0, opts.pack.install_bytes || 0) : 0;
-  return parts + unpacked + (opts.model?.bytes ?? 0);
+  return unpacked + (opts.model?.bytes ?? 0);
 }
 
 /**
@@ -361,7 +362,12 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
   ensureDirs();
   const key = `library:${pack.id}`;
   const total = pack.parts.reduce((a, p) => a + p.bytes, 0);
-  const spaceError = notEnoughSpace(total + Math.max(0, pack.install_bytes || 0));
+  // The parts are freed as they unpack (see `unpack`), so the pack's own peak is
+  // its install_bytes — itself computed with the parts freed as they unpack, and
+  // starting from the summed parts. Hold the parts total as a floor for a pack
+  // with no recorded figure.
+  const peak = Math.max(total, Math.max(0, pack.install_bytes || 0));
+  const spaceError = notEnoughSpace(peak);
   if (spaceError) throw new Error(spaceError);
   const controller = new AbortController();
   aborts.set(key, controller);
@@ -425,13 +431,12 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
       },
       controller.signal,
     );
-    for (const f of partFiles) deleteQuietly(f);
     emit({ key, label: pack.label, status: 'done', completed: total, total });
   } catch (err: any) {
     if (controller.signal.aborted) {
       // A cancel during the unpack leaves a half-built library behind; clear it
-      // so it cannot be mistaken for an installed one. The downloaded parts
-      // stay, so starting again resumes rather than re-downloads.
+      // so it cannot be mistaken for an installed one. Parts the unpacker had
+      // already read were freed and are re-downloaded next time; the rest stay.
       if (jobs.get(key)?.status === 'unpacking') await removeLibrary();
       emit({ ...jobs.get(key)!, status: 'idle', completed: 0, total: 0, speed: 0, eta: 0, note: undefined });
       throw new DownloadCancelled();
@@ -466,6 +471,16 @@ function destFor(name: string): File | null {
  * DEFLATE-compressed (packaging/make_packs.py), so UnzipInflate must be
  * registered; writes are awaited in order per file, with backpressure so the
  * inflater can't outrun the disk.
+ *
+ * The parts are one zip cut into fixed-size pieces in order, so fflate reads
+ * them as one continuous stream, front to back. Each part is deleted once its
+ * last byte has been handed to the inflater (which consumes it synchronously),
+ * so it never sits beside the whole unpacked library — the same discipline the
+ * desktop installer applies with PackParts.free_before (app/server.py). That
+ * lowers the peak the phone must have free to the unpacked library plus the
+ * model. A part freed here is simply re-downloaded on a later attempt if the
+ * unpack (or a cancel) is retried, since the download only skips a part whose
+ * file is present and the right length (see downloadFile).
  */
 async function unpack(parts: File[], onWrite: (bytes: number) => void, signal?: AbortSignal): Promise<void> {
   // Fresh target: a partial earlier attempt must not linger.
@@ -566,6 +581,12 @@ async function unpack(parts: File[], onWrite: (bytes: number) => void, signal?: 
     } finally {
       handle.close();
     }
+    // The part's last byte has been pushed, and fflate inflates as it is pushed,
+    // so nothing later reads this part: free it now. On a failure or a cancel
+    // the throw above keeps the part (and the ones after it) on disk, so a retry
+    // re-downloads only what was actually consumed.
+    if (failed) throw failed;
+    deleteQuietly(part);
   }
   if (failed) throw failed;
   unzip.push(new Uint8Array(0), true);
