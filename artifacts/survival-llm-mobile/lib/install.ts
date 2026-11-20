@@ -51,6 +51,14 @@ export interface Job {
   note?: string;
   /** 1-based number of the attempt now running, when it is a retry. */
   attempt?: number;
+  /**
+   * The stage now running's own progress, when the job's bar covers more than
+   * that stage: a library bar spans its download, the checksum check and the
+   * unpack, so its percentage and the notification are the whole job's while the
+   * byte figures under the bar are this stage's. Absent when the two are the same.
+   */
+  stageCompleted?: number;
+  stageTotal?: number;
 }
 
 type Listener = (job: Job) => void;
@@ -361,17 +369,35 @@ export async function downloadModel(model: ModelInfo): Promise<string> {
 export async function downloadPack(pack: PackInfo): Promise<void> {
   ensureDirs();
   const key = `library:${pack.id}`;
-  const total = pack.parts.reduce((a, p) => a + p.bytes, 0);
+  const downloadBytes = pack.parts.reduce((a, p) => a + p.bytes, 0);
+  const installBytes = Math.max(0, pack.install_bytes || 0);
+  // One bar covers the whole job on one scale, and only ever moves forward: every
+  // part's bytes are counted as they arrive (the transfer), as they are read back
+  // (the checksum check) and as they are written out (the unpack). The unpack
+  // used to be emitted with the downloaded bytes as its completed figure and a
+  // total that grew as it wrote, so the bar started near 100% and ran backwards
+  // for the whole unpack; the check used to restart the bar from where the part
+  // before it ended.
+  const total = 2 * downloadBytes + installBytes;
   // The parts are freed as they unpack (see `unpack`), so the pack's own peak is
   // its install_bytes — itself computed with the parts freed as they unpack, and
   // starting from the summed parts. Hold the parts total as a floor for a pack
   // with no recorded figure.
-  const peak = Math.max(total, Math.max(0, pack.install_bytes || 0));
+  const peak = Math.max(downloadBytes, installBytes);
   const spaceError = notEnoughSpace(peak);
   if (spaceError) throw new Error(spaceError);
   const controller = new AbortController();
   aborts.set(key, controller);
-  emit({ key, label: pack.label, status: 'downloading', completed: 0, total, speed: 0 });
+  emit({
+    key,
+    label: pack.label,
+    status: 'downloading',
+    completed: 0,
+    total,
+    stageCompleted: 0,
+    stageTotal: downloadBytes,
+    speed: 0,
+  });
   try {
     let done = 0;
     const partFiles: File[] = [];
@@ -384,7 +410,16 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
       // identical bars that were never cleared.
       const partKey = `${key}:${i}`;
       const label = pack.parts.length > 1 ? `${pack.label} — part ${i + 1} of ${pack.parts.length}` : pack.label;
-      emit({ key, label, status: 'downloading', completed: done, total, speed: 0 });
+      emit({
+        key,
+        label,
+        status: 'downloading',
+        completed: 2 * done,
+        total,
+        stageCompleted: done,
+        stageTotal: downloadBytes,
+        speed: 0,
+      });
       await downloadFile({
         key: partKey,
         url: part.url,
@@ -392,25 +427,45 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
         expectedBytes: part.bytes,
         signal: controller.signal,
         onProgress: (p) => {
-          const completed = done + Math.min(p.written, part.bytes);
+          const downloaded = done + Math.min(p.written, part.bytes);
           emit({
             key,
             label,
             status: 'downloading',
-            completed,
+            completed: 2 * done + Math.min(p.written, part.bytes),
             total,
+            stageCompleted: downloaded,
+            stageTotal: downloadBytes,
             speed: p.speed,
-            eta: etaSeconds(completed, total, p.speed),
+            eta: etaSeconds(downloaded, downloadBytes, p.speed),
             note: p.note,
             attempt: p.attempt,
           });
         },
       });
-      emit({ key, label, status: 'verifying', completed: done, total, speed: 0 });
+      emit({
+        key,
+        label,
+        status: 'verifying',
+        completed: 2 * done + part.bytes,
+        total,
+        stageCompleted: done + part.bytes,
+        stageTotal: downloadBytes,
+        speed: 0,
+      });
       const sum = await sha256File(
         file,
         (hashed) =>
-          emit({ key, label, status: 'verifying', completed: done + Math.min(hashed, part.bytes), total, speed: 0 }),
+          emit({
+            key,
+            label,
+            status: 'verifying',
+            completed: 2 * done + part.bytes + Math.min(hashed, part.bytes),
+            total,
+            stageCompleted: done + Math.min(hashed, part.bytes),
+            stageTotal: downloadBytes,
+            speed: 0,
+          }),
         controller.signal,
       );
       if (sum !== part.sha256) {
@@ -421,13 +476,32 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
       }
       partFiles.push(file);
       done += part.bytes;
-      emit({ key, label: pack.label, status: 'downloading', completed: done, total, speed: 0 });
+      emit({
+        key,
+        label: pack.label,
+        status: 'downloading',
+        completed: 2 * done,
+        total,
+        stageCompleted: done,
+        stageTotal: downloadBytes,
+        speed: 0,
+      });
     }
-    emit({ key, label: pack.label, status: 'unpacking', completed: total, total });
+    emit({ key, label: pack.label, status: 'unpacking', completed: 2 * downloadBytes, total, speed: 0 });
     await unpack(
       partFiles,
       (written) => {
-        emit({ key, label: pack.label, status: 'unpacking', completed: total, total: total + written });
+        // Count what has been unpacked after the bytes the download and the check
+        // moved: the bar carries on from where they left it instead of starting
+        // over and running backwards.
+        emit({
+          key,
+          label: pack.label,
+          status: 'unpacking',
+          completed: 2 * downloadBytes + Math.min(written, installBytes),
+          total,
+          speed: 0,
+        });
       },
       controller.signal,
     );

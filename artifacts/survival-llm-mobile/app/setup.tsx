@@ -52,6 +52,11 @@ function Option({
 
 function JobView({ job }: { job: Job }) {
   const colors = useColors();
+  // The bar measures the whole job, and shows the same percentage as the
+  // notification. A library bar covers its download, the checksum check and the
+  // unpack, so it is not yet full when the download is in; the byte figures on
+  // the line under it are the download's, which is what the person cares about
+  // there.
   const pct = job.total ? Math.min(100, Math.round((job.completed / job.total) * 100)) : 0;
   // Name the stage and, while downloading, how much is left and how fast — a
   // bare bar with no numbers is what made a slow transfer look like a freeze.
@@ -66,7 +71,7 @@ function JobView({ job }: { job: Job }) {
     line = '';
   } else {
     const parts = ['Downloading'];
-    if (job.total) parts.push(`${pct}%`, `${gb(job.completed)} of ${gb(job.total)}`);
+    if (job.total) parts.push(`${pct}%`, `${gb(job.stageCompleted ?? job.completed)} of ${gb(job.stageTotal ?? job.total)}`);
     else if (job.completed) parts.push(gb(job.completed));
     const speed = rate(job.speed ?? 0);
     if (speed) parts.push(speed);
