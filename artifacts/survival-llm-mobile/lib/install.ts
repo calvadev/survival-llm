@@ -20,6 +20,7 @@ import {
 import { ModelInfo, PackInfo } from './catalog';
 import { downloadFile, pauseTransfer, TransferProgress } from './download';
 import {
+  availableDiskBytes,
   ensureDirs,
   fileAt,
   fileSize,
@@ -150,6 +151,46 @@ export function currentJobs(): Job[] {
   return [...jobs.values()];
 }
 
+/**
+ * Room to leave free beyond the download itself. Android keeps space aside for
+ * its own caches and updates, and its storage accounting runs a little behind
+ * the moment a file is deleted, so a device that is exactly full can still fail
+ * part-way. A gigabyte is small next to these multi-gigabyte downloads and far
+ * cheaper than restarting one.
+ */
+export const SPACE_MARGIN_BYTES = 1_000_000_000;
+
+/** Device free space in bytes, or null when it cannot be read (the web preview). */
+export function freeDiskBytes(): number | null {
+  return availableDiskBytes();
+}
+
+/**
+ * The most space a chosen setup occupies at once: the library parts, the model,
+ * and the unpacked library. The parts stay on disk while the pack unpacks the
+ * library beside them, and the model is written in full before it is moved into
+ * place — so the download sizes alone understate what the phone must have free.
+ */
+export function setupSpaceNeeded(opts: { pack?: PackInfo | null; model?: ModelInfo | null }): number {
+  const parts = opts.pack ? opts.pack.parts.reduce((a, p) => a + p.bytes, 0) : 0;
+  const unpacked = opts.pack ? Math.max(0, opts.pack.install_bytes || 0) : 0;
+  return parts + unpacked + (opts.model?.bytes ?? 0);
+}
+
+/**
+ * A plain-words reason `needBytes` cannot start on this device, or null when it
+ * can — or when the free space is unknown, in which case nothing is blocked.
+ */
+export function notEnoughSpace(needBytes: number, free: number | null = freeDiskBytes()): string | null {
+  if (!needBytes || free === null) return null;
+  const required = needBytes + SPACE_MARGIN_BYTES;
+  if (free >= required) return null;
+  return (
+    `Not enough free space to start: this needs about ${gb(required)} free while it installs, and this phone ` +
+    `has ${gb(free)}. Free up some space, or choose a smaller library or model, then try again.`
+  );
+}
+
 const partUri = (name: string) => `${PARTS_DIR.uri}/${name}`;
 
 /** Seconds remaining at the current rate, or 0 when it cannot be estimated. */
@@ -201,6 +242,8 @@ async function looksLikeGguf(file: File): Promise<boolean> {
 /** Download one of the catalog models and verify it. Result: its file name inside MODELS_DIR. */
 export async function downloadModel(model: ModelInfo): Promise<string> {
   ensureDirs();
+  const spaceError = notEnoughSpace(model.bytes);
+  if (spaceError) throw new Error(spaceError);
   const key = `model:${model.key}`;
   const partName = model.file + '.part';
   const part = fileAt(PARTS_DIR, partName);
@@ -258,6 +301,8 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
   ensureDirs();
   const key = `library:${pack.id}`;
   const total = pack.parts.reduce((a, p) => a + p.bytes, 0);
+  const spaceError = notEnoughSpace(total + Math.max(0, pack.install_bytes || 0));
+  if (spaceError) throw new Error(spaceError);
   emit({ key, label: pack.label, status: 'downloading', completed: 0, total, speed: 0 });
   try {
     let done = 0;

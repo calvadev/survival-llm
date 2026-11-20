@@ -22,6 +22,21 @@ export function ensureDirs() {
   }
 }
 
+/**
+ * Free space on the device's internal storage, in bytes, or null when the
+ * platform cannot say (the web preview, or a probe that threw). Setup compares
+ * this with what the chosen downloads need before starting a multi-gigabyte
+ * transfer, so an impossible download is caught up front rather than an hour in.
+ */
+export function availableDiskBytes(): number | null {
+  try {
+    const free = Paths.availableDiskSpace;
+    return Number.isFinite(free) && free > 0 ? free : null;
+  } catch {
+    return null;
+  }
+}
+
 export function fileAt(dir: Directory, name: string): File {
   return new File(dir.uri, name);
 }

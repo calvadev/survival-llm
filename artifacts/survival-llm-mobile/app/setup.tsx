@@ -7,8 +7,8 @@ import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, 
 import { useRouter } from 'expo-router';
 import { useColors } from '@/hooks/useColors';
 import { FALLBACK_PACKS, fetchPacks, MODELS, PackInfo } from '@/lib/catalog';
-import { duration, gb, rate } from '@/lib/fsutil';
-import { Job } from '@/lib/install';
+import { availableDiskBytes, duration, gb, rate } from '@/lib/fsutil';
+import { Job, notEnoughSpace, setupSpaceNeeded, SPACE_MARGIN_BYTES } from '@/lib/install';
 import { backgroundDownloadsSupported } from '@/modules/foreground-service';
 import { useApp } from '@/lib/state';
 
@@ -105,6 +105,7 @@ export default function SetupScreen() {
   const [customUrl, setCustomUrl] = useState('');
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState('');
+  const [freeBytes, setFreeBytes] = useState<number | null>(null);
 
   useEffect(() => {
     fetchPacks().then(({ packs: live }) => setPacks(live)).catch(() => {});
@@ -125,13 +126,30 @@ export default function SetupScreen() {
   const running = activeJobs.some((j) => j.status !== 'error');
   const done = !needLibrary && !needModel;
 
+  // What this setup needs on disk at its peak, and whether the phone has room.
+  // The figure must cover the library parts, the model, and the unpacked library
+  // (the parts stay while it unpacks), so a person is told up front instead of an
+  // hour into a transfer that then fails for want of space.
+  const needed = setupSpaceNeeded({
+    pack: needLibrary ? pack : null,
+    model: needModel ? model ?? null : null,
+  });
+  useEffect(() => {
+    setFreeBytes(availableDiskBytes());
+  }, [packId, modelKey, needLibrary, needModel]);
+  const spaceProblem = notEnoughSpace(needed, freeBytes);
+
   const canStart =
-    !starting && !running && (needLibrary || needModel) && (!custom || customUrl.trim().startsWith('http'));
+    !starting && !running && !spaceProblem && (needLibrary || needModel) && (!custom || customUrl.trim().startsWith('http'));
 
   const start = async () => {
     setStarting(true);
     setStartError('');
     try {
+      // Re-check with a fresh reading: space can change between opening this
+      // screen and pressing the button.
+      const problem = notEnoughSpace(needed);
+      if (problem) throw new Error(problem);
       const tasks: Promise<void>[] = [];
       if (needLibrary && pack) tasks.push(app.startLibraryDownload(pack));
       if (needModel) tasks.push(app.startModelDownload(modelKey, customUrl.trim()));
@@ -230,19 +248,28 @@ export default function SetupScreen() {
           </Pressable>
         </View>
       ) : (
-        <Pressable
-          onPress={() => void start()}
-          disabled={!canStart}
-          style={[styles.go, { backgroundColor: canStart ? colors.primary : colors.border }]}
-        >
-          {starting || running ? (
-            <ActivityIndicator color={colors.primaryForeground} />
-          ) : (
-            <Text style={{ color: canStart ? colors.primaryForeground : colors.mutedForeground, fontWeight: '700', fontSize: 16 }}>
-              {activeJobs.some((j) => j.status === 'error') ? 'Try again' : `Download${totalGB ? ` ${totalGB.toFixed(1)} GB` : ''}`}
+        <View>
+          {spaceProblem ? (
+            <Text style={{ color: colors.destructive, fontSize: 13.5, marginTop: 16, lineHeight: 20 }}>{spaceProblem}</Text>
+          ) : needed > 0 && freeBytes !== null ? (
+            <Text style={{ color: colors.mutedForeground, fontSize: 13, marginTop: 16, lineHeight: 19 }}>
+              Needs about {gb(needed + SPACE_MARGIN_BYTES)} free while it installs; this phone has {gb(freeBytes)}.
             </Text>
-          )}
-        </Pressable>
+          ) : null}
+          <Pressable
+            onPress={() => void start()}
+            disabled={!canStart}
+            style={[styles.go, { backgroundColor: canStart ? colors.primary : colors.border }]}
+          >
+            {starting || running ? (
+              <ActivityIndicator color={colors.primaryForeground} />
+            ) : (
+              <Text style={{ color: canStart ? colors.primaryForeground : colors.mutedForeground, fontWeight: '700', fontSize: 16 }}>
+                {activeJobs.some((j) => j.status === 'error') ? 'Try again' : `Download${totalGB ? ` ${totalGB.toFixed(1)} GB` : ''}`}
+              </Text>
+            )}
+          </Pressable>
+        </View>
       )}
       <Text style={{ color: colors.mutedForeground, fontSize: 13, marginTop: 12, lineHeight: 19 }}>
         {backgroundDownloadsSupported

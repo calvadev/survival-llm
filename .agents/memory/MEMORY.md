@@ -14,3 +14,4 @@
 - [Android background downloads](android-background-downloads.md) — a foreground service alone doesn't keep JS timers running when backgrounded; a headless JS task does (and holds the wake lock).
 
 - [Android version stamping](android-version-stamping.md) — android/ is gitignored prebuild output; app.json is the single version source, publish.sh stamps Gradle and derives versionCode from semver.
+- [Mobile download peak space](mobile-download-peak-space.md) — the phone keeps library parts while unpacking, so setup needs parts + unpacked + model free, not just the download size.

@@ -24,6 +24,12 @@ export const PARTS_DIR = noDir;
 
 export function ensureDirs() {}
 
+/** No filesystem in the web preview: setup has no free-space figure to check,
+ *  so it skips the check rather than blocking a person who cannot download here. */
+export function availableDiskBytes(): number | null {
+  return null;
+}
+
 export function fileAt(_dir: Directory, _name: string): File {
   return noFile;
 }
