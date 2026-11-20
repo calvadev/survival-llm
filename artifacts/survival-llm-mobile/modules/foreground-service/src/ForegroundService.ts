@@ -4,12 +4,16 @@ import { Platform } from 'react-native';
 /**
  * The Android side of the foreground service. `start` also asks for the
  * notification permission the service needs to be visible; `update` only
- * changes the notification text (the service is already running).
+ * refreshes the notification (the service is already running). Both take the
+ * determinate progress to draw — `max` of 0 means "no total known", which the
+ * service shows as an indeterminate spinner. `consumeCancel` reports a Cancel
+ * the person tapped on the notification, clearing it as it reads.
  */
 interface ForegroundServiceNativeModule extends NativeModule {
-  start(title: string, text: string): boolean;
-  update(title: string, text: string): boolean;
+  start(title: string, text: string, progress: number, max: number): boolean;
+  update(title: string, text: string, progress: number, max: number): boolean;
   stop(): boolean;
+  consumeCancel(): boolean;
 }
 
 // `requireOptionalNativeModule` (rather than `requireNativeModule`) so the app
@@ -30,19 +34,32 @@ if (Platform.OS === 'android') {
  */
 export const backgroundDownloadsSupported = native != null;
 
-/** Start (or restart) the foreground service showing `text`. */
-export function startDownloadService(title: string, text: string): void {
+/**
+ * Start (or restart) the foreground service. `progress` of `max` drives the
+ * bar; pass `max` 0 (the default) for the indeterminate spinner.
+ */
+export function startDownloadService(
+  title: string,
+  text: string,
+  progress = 0,
+  max = 0,
+): void {
   try {
-    native?.start(title, text);
+    native?.start(title, text, progress, max);
   } catch {
     // Never let the indicator break a download.
   }
 }
 
-/** Refresh the notification text; the service is already running. */
-export function updateDownloadService(title: string, text: string): void {
+/** Refresh the notification; the service is already running. */
+export function updateDownloadService(
+  title: string,
+  text: string,
+  progress = 0,
+  max = 0,
+): void {
   try {
-    native?.update(title, text);
+    native?.update(title, text, progress, max);
   } catch {
     // best effort
   }
@@ -54,5 +71,19 @@ export function stopDownloadService(): void {
     native?.stop();
   } catch {
     // best effort
+  }
+}
+
+/**
+ * Whether the person tapped Cancel on the download notification since this was
+ * last asked. Reading it clears it, so whoever sees `true` owns the request.
+ * Always false where the native service is not bundled.
+ */
+export function consumeCancelRequest(): boolean {
+  if (!native) return false;
+  try {
+    return native.consumeCancel();
+  } catch {
+    return false;
   }
 }

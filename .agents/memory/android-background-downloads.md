@@ -24,3 +24,16 @@ stays pending until no download is running. Keep the task key in sync between th
 Kotlin service and the JS registration. Any other long-running JS work in this app
 that must survive backgrounding needs the same treatment (headless task + wake lock
 + foreground notification).
+
+**Notification actions cannot reach JS.** A notification's Cancel action is a
+`PendingIntent` handled on the Java side, so it cannot call a JS function directly.
+The pattern this app uses (and any future notification action needing JS should
+reuse): the service sets a `@Volatile` companion flag, and the headless task — the
+one loop guaranteed to be ticking while a download runs, backgrounded or not — polls
+it once a second through an Expo module function that reads and clears it. The JS
+side then does the real work (aborting each job's `AbortController`). The determinate
+progress bar is driven the same way: `lib/install.ts` `serviceSummary` passes the
+in-app percentage as `progress`/`max` to the service, refreshed ~1/s.
+
+**Why:** without the headless task as the poll point there is no JS context alive to
+receive a background notification action.

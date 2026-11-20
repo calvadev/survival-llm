@@ -8,7 +8,7 @@ import { useRouter } from 'expo-router';
 import { useColors } from '@/hooks/useColors';
 import { FALLBACK_PACKS, fetchPacks, MODELS, PackInfo } from '@/lib/catalog';
 import { availableDiskBytes, duration, gb, rate } from '@/lib/fsutil';
-import { Job, notEnoughSpace, setupSpaceNeeded, SPACE_MARGIN_BYTES } from '@/lib/install';
+import { Job, isCancellation, notEnoughSpace, setupSpaceNeeded, SPACE_MARGIN_BYTES } from '@/lib/install';
 import { backgroundDownloadsSupported } from '@/modules/foreground-service';
 import { useApp } from '@/lib/state';
 
@@ -155,7 +155,8 @@ export default function SetupScreen() {
       if (needModel) tasks.push(app.startModelDownload(modelKey, customUrl.trim()));
       await Promise.all(tasks);
     } catch (err: any) {
-      setStartError(err?.message ?? String(err));
+      // A Cancel is a deliberate stop, not a failure to report.
+      if (!isCancellation(err)) setStartError(err?.message ?? String(err));
     } finally {
       setStarting(false);
     }

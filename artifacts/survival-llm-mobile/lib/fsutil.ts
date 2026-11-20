@@ -50,8 +50,9 @@ export function fileSize(file: File): number {
 }
 
 /** Incremental sha256 over a (possibly multi-GB) file, read in 4 MB chunks.
- *  Reports bytes hashed so the UI can show the check making progress. */
-export async function sha256File(file: File, onProgress?: (hashed: number) => void): Promise<string> {
+ *  Reports bytes hashed so the UI can show the check making progress. Passing
+ *  a `signal` lets a cancel stop the check part-way. */
+export async function sha256File(file: File, onProgress?: (hashed: number) => void, signal?: AbortSignal): Promise<string> {
   const handle = file.open();
   try {
     const hasher = sha256.create();
@@ -59,6 +60,7 @@ export async function sha256File(file: File, onProgress?: (hashed: number) => vo
     let offset = 0;
     const CHUNK = 4 * 1024 * 1024;
     while (offset < total) {
+      if (signal?.aborted) throw new Error('cancelled');
       handle.offset = offset;
       const bytes = await handle.readBytes(Math.min(CHUNK, total - offset));
       if (!bytes || bytes.length === 0) break;

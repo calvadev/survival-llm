@@ -13,6 +13,7 @@ import { File } from 'expo-file-system';
 import { Unzip, UnzipInflate } from 'fflate';
 import { AppRegistry, Platform } from 'react-native';
 import {
+  consumeCancelRequest,
   startDownloadService,
   stopDownloadService,
   updateDownloadService,
@@ -69,12 +70,47 @@ function emit(job: Job) {
  * multi-gigabyte file, and all three run in JavaScript on this thread.
  */
 const SERVICE_STAGES: JobStatus[] = ['downloading', 'verifying', 'unpacking'];
-const SERVICE_REFRESH_MS = 2000;
+/** The notification is a live progress bar, so refresh it about once a second. */
+const SERVICE_REFRESH_MS = 1000;
 let serviceRunning = false;
 let serviceUpdatedAt = 0;
 
-/** What the download notification should say, or null when nothing is running. */
-function serviceSummary(): { title: string; text: string } | null {
+/**
+ * Thrown when a download is stopped by Cancel (from the notification or the
+ * UI). It is a deliberate stop, not a failure: partial files are kept so the
+ * setup can start again where it left off, and callers can ignore it.
+ */
+export class DownloadCancelled extends Error {
+  constructor() {
+    super('Download cancelled.');
+    this.name = 'DownloadCancelled';
+  }
+}
+
+export function isCancellation(err: unknown): boolean {
+  return err instanceof DownloadCancelled || (err instanceof Error && err.name === 'DownloadCancelled');
+}
+
+/**
+ * Abort controllers for the downloads now running, keyed by job key. One
+ * controller covers a whole job, so aborting it stops the transfer, the
+ * checksum check and the unpack alike.
+ */
+const aborts = new Map<string, AbortController>();
+
+/**
+ * Stop every running download, keeping whatever is already on disk so it can be
+ * resumed. Called when the person taps Cancel on the download notification.
+ */
+export function cancelDownloads(): void {
+  for (const job of jobs.values()) {
+    if (!SERVICE_STAGES.includes(job.status)) continue;
+    aborts.get(job.key)?.abort();
+  }
+}
+
+/** What the download notification should show, or null when nothing is running. */
+function serviceSummary(): { title: string; text: string; progress: number; max: number } | null {
   const running = [...jobs.values()].filter((j) => SERVICE_STAGES.includes(j.status));
   if (running.length === 0) return null;
   // The library bar leads setup, so keep showing it while both run.
@@ -82,7 +118,11 @@ function serviceSummary(): { title: string; text: string } | null {
   const stage = job.status === 'verifying' ? 'Checking' : job.status === 'unpacking' ? 'Unpacking' : 'Downloading';
   const pct = job.total ? Math.min(100, Math.round((job.completed / job.total) * 100)) : 0;
   const text = job.total ? `${stage} ${job.label} · ${pct}%` : `${stage} ${job.label}`;
-  return { title: 'Survival LLM', text };
+  // Determinate whenever the total is known — the same percentage the in-app
+  // bars show; without one, leave the service to spin its own indicator.
+  return job.total
+    ? { title: 'Survival LLM', text, progress: pct, max: 100 }
+    : { title: 'Survival LLM', text, progress: 0, max: 0 };
 }
 
 /**
@@ -103,14 +143,14 @@ function syncDownloadService() {
   if (!serviceRunning) {
     serviceRunning = true;
     serviceUpdatedAt = Date.now();
-    startDownloadService(summary.title, summary.text);
+    startDownloadService(summary.title, summary.text, summary.progress, summary.max);
     return;
   }
-  // The notification is a heartbeat, not a progress bar: refresh it a couple of
-  // times a minute rather than on every progress tick.
+  // Refresh the notification's bar and text on a steady beat rather than on
+  // every progress tick, which would be far more updates than a bar needs.
   if (Date.now() - serviceUpdatedAt >= SERVICE_REFRESH_MS) {
     serviceUpdatedAt = Date.now();
-    updateDownloadService(summary.title, summary.text);
+    updateDownloadService(summary.title, summary.text, summary.progress, summary.max);
   }
 }
 
@@ -132,6 +172,9 @@ async function keepDownloadsAlive(): Promise<void> {
   while (Date.now() < deadline) {
     const running = [...jobs.values()].some((j) => SERVICE_STAGES.includes(j.status));
     if (!running) return;
+    // Pick up a Cancel tapped on the notification. This loop is the one place
+    // guaranteed to be ticking while a download runs, backgrounded or not.
+    if (consumeCancelRequest()) cancelDownloads();
     await new Promise<void>((resolve) => setTimeout(resolve, 1000));
   }
 }
@@ -248,6 +291,8 @@ export async function downloadModel(model: ModelInfo): Promise<string> {
   const partName = model.file + '.part';
   const part = fileAt(PARTS_DIR, partName);
   const label = model.name;
+  const controller = new AbortController();
+  aborts.set(key, controller);
 
   const report = (p: TransferProgress) =>
     emit({
@@ -264,11 +309,20 @@ export async function downloadModel(model: ModelInfo): Promise<string> {
 
   emit({ key, label, status: 'downloading', completed: 0, total: model.bytes, speed: 0 });
   try {
-    await downloadFile({ key, url: model.url, dest: part, expectedBytes: model.bytes, onProgress: report });
+    await downloadFile({
+      key,
+      url: model.url,
+      dest: part,
+      expectedBytes: model.bytes,
+      onProgress: report,
+      signal: controller.signal,
+    });
     emit({ key, label, status: 'verifying', completed: 0, total: model.bytes, speed: 0 });
     if (model.sha256) {
-      const sum = await sha256File(part, (hashed) =>
-        emit({ key, label, status: 'verifying', completed: hashed, total: model.bytes, speed: 0 }),
+      const sum = await sha256File(
+        part,
+        (hashed) => emit({ key, label, status: 'verifying', completed: hashed, total: model.bytes, speed: 0 }),
+        controller.signal,
       );
       if (sum !== model.sha256) {
         deleteQuietly(part);
@@ -291,8 +345,14 @@ export async function downloadModel(model: ModelInfo): Promise<string> {
     emit({ key, label, status: 'done', completed: model.bytes, total: model.bytes });
     return model.file;
   } catch (err: any) {
+    if (controller.signal.aborted) {
+      emit({ ...jobs.get(key)!, status: 'idle', completed: 0, total: 0, speed: 0, eta: 0, note: undefined });
+      throw new DownloadCancelled();
+    }
     emit({ ...jobs.get(key)!, status: 'error', error: err?.message ?? String(err), speed: 0, eta: 0 });
     throw err;
+  } finally {
+    aborts.delete(key);
   }
 }
 
@@ -303,6 +363,8 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
   const total = pack.parts.reduce((a, p) => a + p.bytes, 0);
   const spaceError = notEnoughSpace(total + Math.max(0, pack.install_bytes || 0));
   if (spaceError) throw new Error(spaceError);
+  const controller = new AbortController();
+  aborts.set(key, controller);
   emit({ key, label: pack.label, status: 'downloading', completed: 0, total, speed: 0 });
   try {
     let done = 0;
@@ -322,6 +384,7 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
         url: part.url,
         dest: file,
         expectedBytes: part.bytes,
+        signal: controller.signal,
         onProgress: (p) => {
           const completed = done + Math.min(p.written, part.bytes);
           emit({
@@ -338,8 +401,11 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
         },
       });
       emit({ key, label, status: 'verifying', completed: done, total, speed: 0 });
-      const sum = await sha256File(file, (hashed) =>
-        emit({ key, label, status: 'verifying', completed: done + Math.min(hashed, part.bytes), total, speed: 0 }),
+      const sum = await sha256File(
+        file,
+        (hashed) =>
+          emit({ key, label, status: 'verifying', completed: done + Math.min(hashed, part.bytes), total, speed: 0 }),
+        controller.signal,
       );
       if (sum !== part.sha256) {
         deleteQuietly(file);
@@ -352,14 +418,28 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
       emit({ key, label: pack.label, status: 'downloading', completed: done, total, speed: 0 });
     }
     emit({ key, label: pack.label, status: 'unpacking', completed: total, total });
-    await unpack(partFiles, (written) => {
-      emit({ key, label: pack.label, status: 'unpacking', completed: total, total: total + written });
-    });
+    await unpack(
+      partFiles,
+      (written) => {
+        emit({ key, label: pack.label, status: 'unpacking', completed: total, total: total + written });
+      },
+      controller.signal,
+    );
     for (const f of partFiles) deleteQuietly(f);
     emit({ key, label: pack.label, status: 'done', completed: total, total });
   } catch (err: any) {
+    if (controller.signal.aborted) {
+      // A cancel during the unpack leaves a half-built library behind; clear it
+      // so it cannot be mistaken for an installed one. The downloaded parts
+      // stay, so starting again resumes rather than re-downloads.
+      if (jobs.get(key)?.status === 'unpacking') await removeLibrary();
+      emit({ ...jobs.get(key)!, status: 'idle', completed: 0, total: 0, speed: 0, eta: 0, note: undefined });
+      throw new DownloadCancelled();
+    }
     emit({ ...jobs.get(key)!, status: 'error', error: err?.message ?? String(err), speed: 0, eta: 0 });
     throw err;
+  } finally {
+    aborts.delete(key);
   }
 }
 
@@ -387,7 +467,7 @@ function destFor(name: string): File | null {
  * registered; writes are awaited in order per file, with backpressure so the
  * inflater can't outrun the disk.
  */
-async function unpack(parts: File[], onWrite: (bytes: number) => void): Promise<void> {
+async function unpack(parts: File[], onWrite: (bytes: number) => void, signal?: AbortSignal): Promise<void> {
   // Fresh target: a partial earlier attempt must not linger.
   try {
     if (LIBRARY_DIR.exists) LIBRARY_DIR.delete();
@@ -470,6 +550,7 @@ async function unpack(parts: File[], onWrite: (bytes: number) => void): Promise<
     let offset = 0;
     try {
       while (offset < total) {
+        if (signal?.aborted) throw new Error('cancelled');
         if (failed) throw failed;
         while (buffered > MAX_BUFFER) {
           await new Promise<void>((r) => drainWaiters.push(r));
@@ -490,6 +571,7 @@ async function unpack(parts: File[], onWrite: (bytes: number) => void): Promise<
   unzip.push(new Uint8Array(0), true);
   while (pending > 0) {
     await new Promise<void>((r) => fileWaiters.push(r));
+    if (signal?.aborted) throw new Error('cancelled');
     if (failed) throw failed;
   }
   if (failed) throw failed;
