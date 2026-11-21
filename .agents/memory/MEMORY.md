@@ -16,3 +16,5 @@
 - [Android version stamping](android-version-stamping.md) — android/ is gitignored prebuild output; app.json is the single version source, publish.sh stamps Gradle and derives versionCode from semver.
 - [Mobile download peak space](mobile-download-peak-space.md) — the phone keeps library parts while unpacking, so setup needs parts + unpacked + model free, not just the download size.
 - [Mobile setup progress bar scale](mobile-progress-bar-scale.md) — the library job bar counts download + check + unpack on one forward-only scale; stage fields carry the line under it.
+
+- [Library pack resume recovery (mobile)](library-unpack-resume.md) — a resume is sound only if deleted parts are a recorded prefix, no part is dropped while its entries are still writing, failed writes abort the checkpoint, and the checkpoint is replaced atomically.

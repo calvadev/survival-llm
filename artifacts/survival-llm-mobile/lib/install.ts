@@ -9,8 +9,8 @@
  * what is downloading, how fast, how much is left, and what the UI should say.
  */
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { File } from 'expo-file-system';
-import { Unzip, UnzipInflate } from 'fflate';
+import { Directory, File } from 'expo-file-system';
+import { Unzip, UnzipFile, UnzipInflate } from 'fflate';
 import { AppRegistry, Platform } from 'react-native';
 import {
   consumeCancelRequest,
@@ -27,7 +27,7 @@ import {
   fileSize,
   gb,
   LIBRARY_DIR,
-  LIBRARY_TEXT_DIR,
+  libraryStagingDir,
   MODELS_DIR,
   PARTS_DIR,
   sha256File,
@@ -218,15 +218,53 @@ export function freeDiskBytes(): number | null {
 
 /**
  * The most space a chosen setup occupies at once: the unpacked library and the
- * model. The pack's parts are deleted as the unpacker reads past them (see
- * `unpack`), so they never sit beside the whole unpacked library — the peak is
- * the unpacked library (the pack's install_bytes, which already accounts for
- * freeing parts as they unpack) plus the model, which is written in full before
- * it is moved into place.
+ * model. Each pack part is unpacked and deleted as soon as it downloads, so the
+ * parts folder never holds more than the parts not yet unpacked, and the parts
+ * never sit beside the whole unpacked library — the peak is the unpacked library
+ * (the pack's install_bytes, which is computed with the parts freed as they
+ * unpack) plus the model, which is written in full before it is moved into
+ * place.
  */
-export function setupSpaceNeeded(opts: { pack?: PackInfo | null; model?: ModelInfo | null }): number {
+export function setupSpaceNeeded(opts: { pack?: PackInfo | null; model?: ModelInfo | null; reclaimed?: number }): number {
   const unpacked = opts.pack ? Math.max(0, opts.pack.install_bytes || 0) : 0;
-  return unpacked + (opts.model?.bytes ?? 0);
+  // `reclaimed` is what an interrupted attempt already holds and a retry reuses,
+  // so it is deducted: the extra space a resume still needs.
+  return Math.max(0, unpacked + (opts.model?.bytes ?? 0) - Math.max(0, opts.reclaimed ?? 0));
+}
+
+/**
+ * Bytes an interrupted run of `pack` already holds and a retry would reuse: its
+ * partial library plus the parts downloaded but not yet freed. Zero for anything
+ * else — a different pack's leftovers are deleted, not reused — and zero when the
+ * pack has no checkpoint on disk yet.
+ */
+export async function stagedBytesFor(pack: PackInfo): Promise<number> {
+  const staging = libraryStagingDir();
+  const marker = new File(staging.uri, 'pack.json');
+  if (!staging.exists || !marker.exists) return 0;
+  try {
+    const saved = JSON.parse(await marker.text());
+    if (saved?.id !== pack.id || saved?.version !== pack.version) return 0;
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  const walk = (dir: Directory) => {
+    try {
+      if (!dir.exists) return;
+      for (const entry of dir.list()) {
+        if (entry instanceof Directory) walk(entry);
+        else total += fileSize(entry as File);
+      }
+    } catch {
+      // best effort
+    }
+  };
+  walk(staging);
+  for (let i = 0; i < pack.parts.length; i++) {
+    total += fileSize(fileAt(PARTS_DIR, `${pack.id}.${String(i).padStart(3, '0')}.part`));
+  }
+  return total;
 }
 
 /**
@@ -371,40 +409,155 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
   const key = `library:${pack.id}`;
   const downloadBytes = pack.parts.reduce((a, p) => a + p.bytes, 0);
   const installBytes = Math.max(0, pack.install_bytes || 0);
-  // One bar covers the whole job on one scale, and only ever moves forward: every
-  // part's bytes are counted as they arrive (the transfer), as they are read back
-  // (the checksum check) and as they are written out (the unpack). The unpack
-  // used to be emitted with the downloaded bytes as its completed figure and a
-  // total that grew as it wrote, so the bar started near 100% and ran backwards
-  // for the whole unpack; the check used to restart the bar from where the part
-  // before it ended.
+  // One bar covers the whole job on one scale, and only ever moves forward.
+  // Every byte is counted once as it arrives (the transfer), once as it is read
+  // back (the checksum check) and once as it is written out (the unpack). Since a
+  // part is now unpacked right after it downloads, the stages interleave, so the
+  // bar carries a running total of finished work rather than fixed bands — and a
+  // running total can only grow, whatever order the stages fall in.
   const total = 2 * downloadBytes + installBytes;
-  // The parts are freed as they unpack (see `unpack`), so the pack's own peak is
-  // its install_bytes — itself computed with the parts freed as they unpack, and
-  // starting from the summed parts. Hold the parts total as a floor for a pack
-  // with no recorded figure.
+  // The parts are unpacked and freed as they download, so the pack's own peak is
+  // its install_bytes — itself computed with the parts freed as they unpack —
+  // and the parts total is only a floor for a pack with no recorded figure.
   const peak = Math.max(downloadBytes, installBytes);
-  const spaceError = notEnoughSpace(peak);
+
+  // Where each part ends in the zip stream, so a part can be freed — and the
+  // stream restarted — at the right boundary.
+  const partEnds: number[] = [];
+  let stream = 0;
+  for (const p of pack.parts) {
+    stream += p.bytes;
+    partEnds.push(stream);
+  }
+  const partFile = (i: number) => fileAt(PARTS_DIR, `${pack.id}.${String(i).padStart(3, '0')}.part`);
+
+  // Where this run picks the stream up, and how far its library is trusted. The
+  // marker records the number of leading parts whose unpacked files are on disk
+  // for good; the next run resumes from there. That count is written *before*
+  // the parts it covers are deleted, so a part only ever disappears once the
+  // marker says it need not be re-read. Missing files alone cannot stand in for
+  // the marker — a part is also missing when its download or checksum failed
+  // before it was ever unpacked, and treating that as "already done" would skip
+  // the rest of the pack forever.
+  const staging = libraryStagingDir();
+  const marker = new File(staging.uri, 'pack.json');
+  // Written beside the live marker and renamed over it: the rename is one atomic
+  // step, so a crash mid-save leaves either the old checkpoint or the new one —
+  // never a half-written marker. Overwriting in place would risk destroying the
+  // only record of parts already deleted, forcing a full re-download.
+  const markerTmp = new File(staging.uri, 'pack.json.tmp');
+  const saveMarker = async (consumed: number): Promise<boolean> => {
+    try {
+      markerTmp.create({ intermediates: true, overwrite: true });
+      await markerTmp.write(JSON.stringify({ id: pack.id, version: pack.version, consumed }));
+      markerTmp.move(marker, { overwrite: true });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  let consumed = 0;
+  let resume = false;
+  try {
+    if (staging.exists && marker.exists) {
+      const saved = JSON.parse(await marker.text());
+      if (saved?.id === pack.id && saved?.version === pack.version) {
+        consumed = Math.max(0, Math.min(pack.parts.length, Number(saved.consumed) || 0));
+        resume = true;
+      }
+    }
+  } catch {
+    resume = false;
+    consumed = 0;
+  }
+  const start = resume ? consumed : 0;
+  // Space: a previous, unfinished run of this pack has already put part of the
+  // install on disk — its partial library and the parts it has not yet freed.
+  // That IS reused, so only the difference has to be free; asking for the whole
+  // peak again would fail a retry on a phone that comfortably fits the finish.
+  const reused = resume ? await stagedBytesFor(pack) : 0;
+  const spaceError = notEnoughSpace(Math.max(0, peak - reused));
   if (spaceError) throw new Error(spaceError);
+  const deletePartsBelow = (count: number) => {
+    for (let i = 0; i < count; i++) deleteQuietly(partFile(i));
+  };
+  if (!resume) {
+    // A leftover partial library from another pack (or another release) is
+    // cleared rather than mixed in.
+    try {
+      if (staging.exists) staging.delete();
+    } catch {
+      // best effort
+    }
+    deletePartsBelow(pack.parts.length);
+  } else {
+    // Parts the marker says are done, but whose deletion did not finish.
+    deletePartsBelow(consumed);
+  }
+  const textDir = new Directory(staging.uri, 'text');
+  staging.create({ intermediates: true, idempotent: true });
+  textDir.create({ intermediates: true, idempotent: true });
+  // A fresh run starts at zero; a resumed one keeps its checkpoint untouched.
+  if (!resume) await saveMarker(0);
+
   const controller = new AbortController();
   aborts.set(key, controller);
+
+  // Where the stream starts on this run. A resumed unpacker counts its bytes from
+  // here, so its own offsets are relative and are lifted back to absolute before
+  // they are compared against part boundaries.
+  const resumeOffset = start > 0 ? partEnds[start - 1] : 0;
+  // Finished work on the job's scale. Only ever grows.
+  let work = 2 * resumeOffset;
+  // Where the inflater's running total stood when the part now feeding began, so
+  // the unpack's own bytes can be counted in pieces between downloads.
+  let unpackBase = 0;
+  const unpacker = new PackUnpacker(
+    staging,
+    textDir,
+    (written) =>
+      emit({
+        key,
+        label: pack.label,
+        status: 'unpacking',
+        completed: Math.min(total, work + (written - unpackBase)),
+        total,
+        speed: 0,
+      }),
+    controller.signal,
+  );
+  // Advance the resume point past the parts whose files are on disk for good. The
+  // boundary comes from the unpacker, which holds it back until the entries inside
+  // those parts have finished writing; the caller then waits for those writes to
+  // reach the disk before recording the point and dropping the parts. Only then is
+  // a part truly re-downloadable — the marker already covers it.
+  const commitUnpackedParts = async () => {
+    await unpacker.settle();
+    const boundary = resumeOffset + unpacker.safeOffset;
+    let count = 0;
+    while (count < pack.parts.length && partEnds[count] <= boundary) count++;
+    if (count <= consumed) return;
+    if (await saveMarker(count)) {
+      consumed = count;
+      deletePartsBelow(count);
+    }
+  };
+
   emit({
     key,
     label: pack.label,
     status: 'downloading',
-    completed: 0,
+    completed: work,
     total,
-    stageCompleted: 0,
+    stageCompleted: start > 0 ? partEnds[start - 1] : 0,
     stageTotal: downloadBytes,
     speed: 0,
   });
   try {
-    let done = 0;
-    const partFiles: File[] = [];
-    for (let i = 0; i < pack.parts.length; i++) {
+    for (let i = start; i < pack.parts.length; i++) {
       const part = pack.parts[i];
-      const partName = `${pack.id}.${String(i).padStart(3, '0')}.part`;
-      const file = fileAt(PARTS_DIR, partName);
+      const file = partFile(i);
+      const doneBefore = i > 0 ? partEnds[i - 1] : 0;
       // Resume state stays per-part (each part is its own HTTP download), but
       // progress goes to the one pack job — per-part jobs stacked up as
       // identical bars that were never cleared.
@@ -414,9 +567,9 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
         key,
         label,
         status: 'downloading',
-        completed: 2 * done,
+        completed: work,
         total,
-        stageCompleted: done,
+        stageCompleted: doneBefore,
         stageTotal: downloadBytes,
         speed: 0,
       });
@@ -427,29 +580,30 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
         expectedBytes: part.bytes,
         signal: controller.signal,
         onProgress: (p) => {
-          const downloaded = done + Math.min(p.written, part.bytes);
+          const arrived = doneBefore + Math.min(p.written, part.bytes);
           emit({
             key,
             label,
             status: 'downloading',
-            completed: 2 * done + Math.min(p.written, part.bytes),
+            completed: Math.min(total, work + Math.min(p.written, part.bytes)),
             total,
-            stageCompleted: downloaded,
+            stageCompleted: arrived,
             stageTotal: downloadBytes,
             speed: p.speed,
-            eta: etaSeconds(downloaded, downloadBytes, p.speed),
+            eta: etaSeconds(arrived, downloadBytes, p.speed),
             note: p.note,
             attempt: p.attempt,
           });
         },
       });
+      work += part.bytes;
       emit({
         key,
         label,
         status: 'verifying',
-        completed: 2 * done + part.bytes,
+        completed: Math.min(total, work),
         total,
-        stageCompleted: done + part.bytes,
+        stageCompleted: doneBefore + part.bytes,
         stageTotal: downloadBytes,
         speed: 0,
       });
@@ -460,9 +614,9 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
             key,
             label,
             status: 'verifying',
-            completed: 2 * done + part.bytes + Math.min(hashed, part.bytes),
+            completed: Math.min(total, work + Math.min(hashed, part.bytes)),
             total,
-            stageCompleted: done + Math.min(hashed, part.bytes),
+            stageCompleted: doneBefore + Math.min(hashed, part.bytes),
             stageTotal: downloadBytes,
             speed: 0,
           }),
@@ -474,44 +628,47 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
           'The downloaded library failed its integrity check (the file on disk does not match the published checksum). It was deleted; try the download again.',
         );
       }
-      partFiles.push(file);
-      done += part.bytes;
-      emit({
-        key,
-        label: pack.label,
-        status: 'downloading',
-        completed: 2 * done,
-        total,
-        stageCompleted: done,
-        stageTotal: downloadBytes,
-        speed: 0,
-      });
+      work += part.bytes;
+      // Verified: unpack it now, so the download folder only ever holds the parts
+      // not yet unpacked. The part is dropped once the entries inside it have been
+      // written (see commitUnpackedParts), not the moment the inflater reads past
+      // it, so a resume can still re-extract anything it was part-way through.
+      unpackBase = unpacker.unpackedBytes;
+      emit({ key, label: pack.label, status: 'unpacking', completed: Math.min(total, work), total, speed: 0 });
+      await unpacker.feed(file);
+      work += unpacker.unpackedBytes - unpackBase;
+      await commitUnpackedParts();
     }
-    emit({ key, label: pack.label, status: 'unpacking', completed: 2 * downloadBytes, total, speed: 0 });
-    await unpack(
-      partFiles,
-      (written) => {
-        // Count what has been unpacked after the bytes the download and the check
-        // moved: the bar carries on from where they left it instead of starting
-        // over and running backwards.
-        emit({
-          key,
-          label: pack.label,
-          status: 'unpacking',
-          completed: 2 * downloadBytes + Math.min(written, installBytes),
-          total,
-          speed: 0,
-        });
-      },
-      controller.signal,
-    );
+    // Every part is in: close the stream and check the library is whole.
+    unpackBase = unpacker.unpackedBytes;
+    await unpacker.finish();
+    work += unpacker.unpackedBytes - unpackBase;
+    const index = new File(staging.uri, 'index.sqlite');
+    if (!index.exists || fileSize(index) === 0) {
+      throw new Error('The library unpacked without its search index. The download may be damaged; try again.');
+    }
+    // Swap the finished library in. The move is a rename on the same filesystem,
+    // so it is instant and needs no extra room; the library already there (an
+    // earlier pack, say) is only removed once the new one is ready.
+    deleteQuietly(marker);
+    try {
+      if (LIBRARY_DIR.exists) LIBRARY_DIR.delete();
+    } catch {
+      // best effort
+    }
+    await staging.move(LIBRARY_DIR, { overwrite: true });
+    // Nothing is left to resume from, so clear the parts the unpack did not need
+    // to free (the last one, whose end no entry follows).
+    for (let i = 0; i < pack.parts.length; i++) deleteQuietly(partFile(i));
     emit({ key, label: pack.label, status: 'done', completed: total, total });
   } catch (err: any) {
+    // Let writes already handed to the disk finish before the attempt ends, so a
+    // retry never opens a file the old run is still writing.
+    await unpacker.settle();
     if (controller.signal.aborted) {
-      // A cancel during the unpack leaves a half-built library behind; clear it
-      // so it cannot be mistaken for an installed one. Parts the unpacker had
-      // already read were freed and are re-downloaded next time; the rest stay.
-      if (jobs.get(key)?.status === 'unpacking') await removeLibrary();
+      // A cancel leaves the partial library and the remaining parts in place, so
+      // starting again resumes from the first part not yet unpacked instead of
+      // re-downloading what is already there.
       emit({ ...jobs.get(key)!, status: 'idle', completed: 0, total: 0, speed: 0, eta: 0, note: undefined });
       throw new DownloadCancelled();
     }
@@ -529,151 +686,226 @@ export async function pauseJob(key: string) {
   if (job && job.status === 'downloading') emit({ ...job, status: 'paused', note: 'Paused — your progress is saved.', speed: 0 });
 }
 
-/** Map a zip entry name to its destination inside the library folder. */
-function destFor(name: string): File | null {
+/** Map a zip entry name to its destination inside the folder being unpacked. */
+function destFor(name: string, root: Directory, textDir: Directory): File | null {
   const clean = name.replace(/^\.\//, '');
   if (!clean || clean.endsWith('/')) return null;
   const segments = clean.split('/');
-  if (segments[segments.length - 1] === 'index.sqlite') return new File(LIBRARY_DIR.uri, 'index.sqlite');
+  if (segments[segments.length - 1] === 'index.sqlite') return new File(root.uri, 'index.sqlite');
   const t = segments.indexOf('text');
-  if (t >= 0 && t < segments.length - 1) return new File(LIBRARY_TEXT_DIR.uri, ...segments.slice(t + 1));
+  if (t >= 0 && t < segments.length - 1) return new File(textDir.uri, ...segments.slice(t + 1));
   return null;
 }
 
+/** One chunk of the zip stream read at a time: the unit the inflater is fed. */
+const FEED_CHUNK = 4 * 1024 * 1024;
+/** Inflated bytes allowed to be ahead of the disk before the feed pauses. */
+const MAX_BUFFER = 32 * 1024 * 1024;
+
 /**
- * Unpack the pack's zip parts with fflate's streaming unzip. The pack zips are
- * DEFLATE-compressed (packaging/make_packs.py), so UnzipInflate must be
- * registered; writes are awaited in order per file, with backpressure so the
- * inflater can't outrun the disk.
+ * The streaming unzip behind a library pack, fed one downloaded part at a time.
  *
  * The parts are one zip cut into fixed-size pieces in order, so fflate reads
- * them as one continuous stream, front to back. Each part is deleted once its
- * last byte has been handed to the inflater (which consumes it synchronously),
- * so it never sits beside the whole unpacked library — the same discipline the
- * desktop installer applies with PackParts.free_before (app/server.py). That
- * lowers the peak the phone must have free to the unpacked library plus the
- * model. A part freed here is simply re-downloaded on a later attempt if the
- * unpack (or a cancel) is retried, since the download only skips a part whose
- * file is present and the right length (see downloadFile).
+ * them as one continuous stream, front to back (packaging/make_packs.py). The
+ * pack zips are DEFLATE-compressed, so UnzipInflate must be registered. Writes
+ * are awaited in order per file, with backpressure so the inflater cannot
+ * outrun the disk.
+ *
+ * Unpacking happens as the parts arrive rather than after all of them have
+ * downloaded: each verified part is fed to the inflater and then dropped once
+ * the entries inside it have been written, so the parts folder only holds what is
+ * still needed. That keeps the phone's peak down and means an interrupted setup
+ * never re-downloads a part it already unpacked.
+ *
+ * Dropping a part is what makes a resume possible: the marker records how many
+ * leading parts are done, and the next run re-downloads only from there. A part
+ * is dropped only once every entry inside it has been written and closed, and the
+ * boundary the marker records is held below the earliest entry still being
+ * written — otherwise the next run could start inside that entry, fflate would
+ * skip its header, and the file would be left short.
  */
-async function unpack(parts: File[], onWrite: (bytes: number) => void, signal?: AbortSignal): Promise<void> {
-  // Fresh target: a partial earlier attempt must not linger.
-  try {
-    if (LIBRARY_DIR.exists) LIBRARY_DIR.delete();
-  } catch {
-    // best effort
+class PackUnpacker {
+  private readonly unzip = new Unzip();
+  private readonly root: Directory;
+  private readonly textDir: Directory;
+  private readonly onWrite: (written: number) => void;
+  private readonly signal?: AbortSignal;
+
+  /** Inflated bytes written to the library so far. */
+  private written = 0;
+  /** Entries opened but not yet closed. */
+  private pending = 0;
+  /** Inflated bytes handed to the inflater but not yet written. */
+  private buffered = 0;
+  private failed: Error | null = null;
+  private readonly fileWaiters: (() => void)[] = [];
+  private readonly drainWaiters: (() => void)[] = [];
+  /**
+   * Zip-stream bytes handed to the inflater, not counting the chunk now being
+   * pushed. A header is parsed in the middle of a push, so at that moment this is
+   * never ahead of the header.
+   */
+  private pushed = 0;
+  /**
+   * Entries that have been opened but whose last byte has not been written and
+   * closed yet, each with a conservative lower bound on its header and the tail
+   * of its write chain. The recoverable boundary is held at the earliest of them:
+   * a part must not be freed (and then be gone on a resume) while an entry inside
+   * it is still being written, or the fresh unzip would skip that entry and leave
+   * its file short.
+   */
+  private readonly inFlight: { lower: number; chain: Promise<void> }[] = [];
+
+  constructor(root: Directory, textDir: Directory, onWrite: (written: number) => void, signal?: AbortSignal) {
+    this.root = root;
+    this.textDir = textDir;
+    this.onWrite = onWrite;
+    this.signal = signal;
+    this.unzip.register(UnzipInflate);
+    this.unzip.onfile = (entry) => this.openEntry(entry);
   }
-  LIBRARY_DIR.create({ intermediates: true, idempotent: true });
-  LIBRARY_TEXT_DIR.create({ intermediates: true, idempotent: true });
 
-  const CHUNK = 4 * 1024 * 1024;
-  const MAX_BUFFER = 32 * 1024 * 1024; // inflated bytes allowed to be ahead of the disk
-  let written = 0;
-  let pending = 0;
-  let buffered = 0;
-  let failed: Error | null = null;
-  const fileWaiters: (() => void)[] = [];
-  const drainWaiters: (() => void)[] = [];
-  const pokeFiles = () => fileWaiters.splice(0).forEach((w) => w());
-  const pokeDrain = () => drainWaiters.splice(0).forEach((w) => w());
+  /** Inflated bytes written to the library so far. */
+  get unpackedBytes(): number {
+    return this.written;
+  }
 
-  const unzip = new Unzip();
-  unzip.register(UnzipInflate);
-  unzip.onfile = (entry) => {
-    const dest = destFor(entry.name);
-    if (!dest) return; // not started: fflate skips its data
+  /**
+   * The stream offset a fresh unzip may restart from. Bytes below it sit in parts
+   * that are safe to delete: every entry inside those parts has been written and
+   * closed, and the entry now in progress (if any) starts at or after it, so a
+   * fresh unzip started here finds that entry's header and rebuilds it.
+   */
+  get safeOffset(): number {
+    let boundary = Infinity;
+    for (const e of this.inFlight) if (e.lower < boundary) boundary = e.lower;
+    // With nothing open, hold back one chunk to cover a header the inflater is
+    // part-way through parsing (it is not an entry yet).
+    return boundary === Infinity ? Math.max(0, this.pushed - FEED_CHUNK) : boundary;
+  }
+
+  private openEntry(entry: UnzipFile) {
+    const dest = destFor(entry.name, this.root, this.textDir);
+    if (!dest) return; // not started: fflate skips its data, nothing to write
     let handle: ReturnType<File['open']>;
     try {
       dest.create({ intermediates: true, overwrite: true });
       handle = dest.open();
     } catch (err: any) {
-      failed = err instanceof Error ? err : new Error(String(err));
+      this.failed = err instanceof Error ? err : new Error(String(err));
       return;
     }
-    pending += 1;
+    // The header was parsed part-way through the current chunk, so back the lower
+    // bound off one chunk to be sure it never sits ahead of the header.
+    const inflight = { lower: Math.max(0, this.pushed - FEED_CHUNK), chain: Promise.resolve() };
+    this.inFlight.push(inflight);
+    this.pending += 1;
     let finished = false;
     const finish = () => {
-      if (!finished) {
-        finished = true;
-        pending -= 1;
-        pokeFiles();
+      if (finished) return;
+      finished = true;
+      this.pending -= 1;
+      // On a failure the entry stays in `inFlight`, so the recoverable boundary
+      // stays below it and no part it needed is ever recorded or dropped.
+      if (!this.failed) {
+        const at = this.inFlight.indexOf(inflight);
+        if (at >= 0) this.inFlight.splice(at, 1);
       }
+      this.pokeFiles();
     };
     // Writes to one file must land in order, and writeBytes is asynchronous:
     // chain them. Errors and the final chunk close the handle exactly once.
-    let chain: Promise<void> = Promise.resolve();
+    let chain: Promise<void> = inflight.chain;
     entry.ondata = (err, chunk, final) => {
       const data = chunk;
-      buffered += data.length;
+      this.buffered += data.length;
       chain = chain.then(async () => {
         try {
           if (err) throw err instanceof Error ? err : new Error(String(err));
-          if (!failed) {
+          if (!this.failed) {
             if (data.length) {
               await handle.writeBytes(data);
-              written += data.length;
-              if (written % (32 * 1024 * 1024) < data.length) onWrite(written);
+              const before = this.written;
+              this.written += data.length;
+              // Report about every 32 MB rather than on every chunk.
+              if (Math.floor(before / MAX_BUFFER) !== Math.floor(this.written / MAX_BUFFER)) this.onWrite(this.written);
             }
             if (final) await handle.close();
           }
         } catch (e: any) {
-          failed = failed ?? (e instanceof Error ? e : new Error(String(e)));
+          this.failed = this.failed ?? (e instanceof Error ? e : new Error(String(e)));
           try {
             await handle.close();
           } catch {
             // already closed
           }
         } finally {
-          buffered -= data.length;
-          if (buffered <= MAX_BUFFER) pokeDrain();
-          if (final || failed) finish();
+          this.buffered -= data.length;
+          if (this.buffered <= MAX_BUFFER) this.pokeDrain();
+          if (final || this.failed) finish();
         }
       });
+      inflight.chain = chain;
     };
     entry.start();
-  };
+  }
 
-  for (const part of parts) {
+  /** Feed one downloaded, verified part's bytes to the inflater. */
+  async feed(part: File): Promise<void> {
     const handle = part.open();
-    const total = part.size ?? 0;
+    const size = part.size ?? 0;
     let offset = 0;
     try {
-      while (offset < total) {
-        if (signal?.aborted) throw new Error('cancelled');
-        if (failed) throw failed;
-        while (buffered > MAX_BUFFER) {
-          await new Promise<void>((r) => drainWaiters.push(r));
-          if (failed) throw failed;
+      while (offset < size) {
+        if (this.signal?.aborted) throw new Error('cancelled');
+        if (this.failed) throw this.failed;
+        while (this.buffered > MAX_BUFFER) {
+          await new Promise<void>((r) => this.drainWaiters.push(r));
+          if (this.signal?.aborted) throw new Error('cancelled');
+          if (this.failed) throw this.failed;
         }
         handle.offset = offset;
-        const bytes = await handle.readBytes(Math.min(CHUNK, total - offset));
+        const bytes = await handle.readBytes(Math.min(FEED_CHUNK, size - offset));
         if (!bytes || bytes.length === 0) break;
-        unzip.push(bytes, false);
+        this.unzip.push(bytes, false);
         offset += bytes.length;
+        // Count the bytes only after the inflater has them: a header parsed
+        // during the push must never look like it sits before `pushed`.
+        this.pushed += bytes.length;
         await new Promise((r) => setTimeout(r, 0)); // let progress paint
       }
     } finally {
       handle.close();
     }
-    // The part's last byte has been pushed, and fflate inflates as it is pushed,
-    // so nothing later reads this part: free it now. On a failure or a cancel
-    // the throw above keeps the part (and the ones after it) on disk, so a retry
-    // re-downloads only what was actually consumed.
-    if (failed) throw failed;
-    deleteQuietly(part);
+    if (this.failed) throw this.failed;
   }
-  if (failed) throw failed;
-  unzip.push(new Uint8Array(0), true);
-  while (pending > 0) {
-    await new Promise<void>((r) => fileWaiters.push(r));
-    if (signal?.aborted) throw new Error('cancelled');
-    if (failed) throw failed;
+
+  /**
+   * Wait for every byte handed to an entry so far to reach the disk, and fail if
+   * any write or close did. Entries still awaiting their last chunk stay open;
+   * the returned promise resolves only once their pending writes are done, so
+   * nothing is left writing when the caller advances the resume point or gives up
+   * on the attempt. A failed write throws here rather than being swallowed, so
+   * the caller never records or deletes a part behind incomplete output.
+   */
+  async settle(): Promise<void> {
+    await Promise.allSettled(this.inFlight.map((e) => e.chain));
+    if (this.failed) throw this.failed;
   }
-  if (failed) throw failed;
-  const index = new File(LIBRARY_DIR.uri, 'index.sqlite');
-  if (!index.exists || fileSize(index) === 0) {
-    throw new Error('The library unpacked without its search index. The download may be damaged; try again.');
+
+  /** Close the stream and wait for the last writes to reach the disk. */
+  async finish(): Promise<void> {
+    this.unzip.push(new Uint8Array(0), true);
+    while (this.pending > 0) {
+      await new Promise<void>((r) => this.fileWaiters.push(r));
+      if (this.signal?.aborted) throw new Error('cancelled');
+      if (this.failed) throw this.failed;
+    }
+    if (this.failed) throw this.failed;
   }
+
+  private pokeFiles = () => this.fileWaiters.splice(0).forEach((w) => w());
+  private pokeDrain = () => this.drainWaiters.splice(0).forEach((w) => w());
 }
 
 /** Where a downloaded model file lives, if it does. */
@@ -694,6 +926,13 @@ export async function removeModel(fileName: string) {
 export async function removeLibrary() {
   try {
     if (LIBRARY_DIR.exists) LIBRARY_DIR.delete();
+  } catch {
+    // best effort
+  }
+  // A half-unpacked library from an interrupted setup goes with it.
+  try {
+    const staging = libraryStagingDir();
+    if (staging.exists) staging.delete();
   } catch {
     // best effort
   }

@@ -8,7 +8,7 @@ import { useRouter } from 'expo-router';
 import { useColors } from '@/hooks/useColors';
 import { FALLBACK_PACKS, fetchPacks, MODELS, PackInfo } from '@/lib/catalog';
 import { availableDiskBytes, duration, gb, rate } from '@/lib/fsutil';
-import { Job, isCancellation, notEnoughSpace, setupSpaceNeeded, SPACE_MARGIN_BYTES } from '@/lib/install';
+import { Job, isCancellation, notEnoughSpace, setupSpaceNeeded, SPACE_MARGIN_BYTES, stagedBytesFor } from '@/lib/install';
 import { backgroundDownloadsSupported } from '@/modules/foreground-service';
 import { useApp } from '@/lib/state';
 
@@ -111,6 +111,8 @@ export default function SetupScreen() {
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState('');
   const [freeBytes, setFreeBytes] = useState<number | null>(null);
+  // Bytes an interrupted attempt already holds and a retry would reuse.
+  const [reclaimed, setReclaimed] = useState(0);
 
   useEffect(() => {
     fetchPacks().then(({ packs: live }) => setPacks(live)).catch(() => {});
@@ -138,10 +140,26 @@ export default function SetupScreen() {
   const needed = setupSpaceNeeded({
     pack: needLibrary ? pack : null,
     model: needModel ? model ?? null : null,
+    reclaimed: needLibrary ? reclaimed : 0,
   });
   useEffect(() => {
     setFreeBytes(availableDiskBytes());
-  }, [packId, modelKey, needLibrary, needModel]);
+    // A resumed attempt already holds part of the install; that space is reused,
+    // so the figure above is only what is still missing.
+    let alive = true;
+    if (needLibrary && pack) {
+      stagedBytesFor(pack)
+        .then((n) => {
+          if (alive) setReclaimed(n);
+        })
+        .catch(() => {});
+    } else {
+      setReclaimed(0);
+    }
+    return () => {
+      alive = false;
+    };
+  }, [pack, packId, modelKey, needLibrary, needModel]);
   const spaceProblem = notEnoughSpace(needed, freeBytes);
 
   const canStart =

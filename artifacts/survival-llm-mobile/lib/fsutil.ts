@@ -16,6 +16,17 @@ export const LIBRARY_TEXT_DIR = new Directory(LIBRARY_DIR.uri, 'text');
 export const MODELS_DIR = new Directory(DATA_DIR.uri, 'models');
 export const PARTS_DIR = new Directory(DATA_DIR.uri, 'parts');
 
+/**
+ * Where a library pack unpacks before it becomes the library. Building it here
+ * rather than in LIBRARY_DIR keeps the installed library intact until the new
+ * one is whole, and keeps a half-unpacked library from ever looking installed —
+ * the partial folder survives an interrupted setup so the next run can resume
+ * it instead of unpacking from the start (see `downloadPack`).
+ */
+export function libraryStagingDir(): Directory {
+  return new Directory(DATA_DIR.uri, 'library.partial');
+}
+
 export function ensureDirs() {
   for (const dir of [DATA_DIR, LIBRARY_DIR, LIBRARY_TEXT_DIR, MODELS_DIR, PARTS_DIR]) {
     if (!dir.exists) dir.create({ intermediates: true, idempotent: true });
