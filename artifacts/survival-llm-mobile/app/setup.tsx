@@ -64,7 +64,12 @@ function JobView({ job }: { job: Job }) {
   if (job.status === 'verifying') {
     line = job.total ? `Checking the download · ${pct}%` : 'Checking the download…';
   } else if (job.status === 'unpacking') {
-    line = 'Unpacking… (a few minutes)';
+    // The unpack is the longest silent stage; name how far it has got from the
+    // bytes written against the install size, the way the download line does.
+    const stagePct = job.stageTotal
+      ? Math.min(100, Math.round(((job.stageCompleted ?? 0) / job.stageTotal) * 100))
+      : 0;
+    line = job.stageTotal ? `Unpacking · ${stagePct}%` : 'Unpacking… (a few minutes)';
   } else if (job.status === 'paused') {
     line = 'Paused';
   } else if (job.status === 'error') {

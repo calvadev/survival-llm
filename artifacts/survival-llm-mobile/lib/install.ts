@@ -522,6 +522,10 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
         status: 'unpacking',
         completed: Math.min(total, work + (written - unpackBase)),
         total,
+        // The bar keeps measuring the whole job; the byte figures on the line
+        // under it are the unpack's own, so the line can name how far it has got.
+        stageCompleted: written,
+        stageTotal: installBytes,
         speed: 0,
       }),
     controller.signal,
@@ -634,7 +638,16 @@ export async function downloadPack(pack: PackInfo): Promise<void> {
       // written (see commitUnpackedParts), not the moment the inflater reads past
       // it, so a resume can still re-extract anything it was part-way through.
       unpackBase = unpacker.unpackedBytes;
-      emit({ key, label: pack.label, status: 'unpacking', completed: Math.min(total, work), total, speed: 0 });
+      emit({
+        key,
+        label: pack.label,
+        status: 'unpacking',
+        completed: Math.min(total, work),
+        total,
+        stageCompleted: unpacker.unpackedBytes,
+        stageTotal: installBytes,
+        speed: 0,
+      });
       await unpacker.feed(file);
       work += unpacker.unpackedBytes - unpackBase;
       await commitUnpackedParts();
