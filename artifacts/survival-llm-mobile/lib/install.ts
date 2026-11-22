@@ -233,26 +233,15 @@ export function setupSpaceNeeded(opts: { pack?: PackInfo | null; model?: ModelIn
 }
 
 /**
- * Bytes an interrupted run of `pack` already holds and a retry would reuse: its
- * partial library plus the parts downloaded but not yet freed. Zero for anything
- * else — a different pack's leftovers are deleted, not reused — and zero when the
- * pack has no checkpoint on disk yet.
+ * Bytes on disk under `dir`, walking subdirectories. Best-effort: an entry that
+ * cannot be read is skipped rather than aborting the whole count.
  */
-export async function stagedBytesFor(pack: PackInfo): Promise<number> {
-  const staging = libraryStagingDir();
-  const marker = new File(staging.uri, 'pack.json');
-  if (!staging.exists || !marker.exists) return 0;
-  try {
-    const saved = JSON.parse(await marker.text());
-    if (saved?.id !== pack.id || saved?.version !== pack.version) return 0;
-  } catch {
-    return 0;
-  }
+function dirBytes(dir: Directory): number {
   let total = 0;
-  const walk = (dir: Directory) => {
+  const walk = (d: Directory) => {
     try {
-      if (!dir.exists) return;
-      for (const entry of dir.list()) {
+      if (!d.exists) return;
+      for (const entry of d.list()) {
         if (entry instanceof Directory) walk(entry);
         else total += fileSize(entry as File);
       }
@@ -260,11 +249,98 @@ export async function stagedBytesFor(pack: PackInfo): Promise<number> {
       // best effort
     }
   };
-  walk(staging);
-  for (let i = 0; i < pack.parts.length; i++) {
-    total += fileSize(fileAt(PARTS_DIR, `${pack.id}.${String(i).padStart(3, '0')}.part`));
-  }
+  walk(dir);
   return total;
+}
+
+/**
+ * Library part files are named `<packId>.<index>.part` (the index is zero-padded,
+ * see `downloadPack`), while model parts end in `<name>.gguf.part`. This pattern
+ * tells the two apart so a count — or a delete — touches only library parts.
+ */
+const LIBRARY_PART_RE = /\.\d+\.part$/;
+
+function libraryPartFiles(): File[] {
+  try {
+    if (!PARTS_DIR.exists) return [];
+    return PARTS_DIR.list().filter((e): e is File => e instanceof File && LIBRARY_PART_RE.test(e.name));
+  } catch {
+    return [];
+  }
+}
+
+/** Total bytes of the library part files in the parts folder, any pack. */
+function libraryPartsBytes(): number {
+  let total = 0;
+  for (const f of libraryPartFiles()) total += fileSize(f);
+  return total;
+}
+
+/**
+ * What a half-finished library setup holds on disk, with a single walk (the
+ * partial library can hold hundreds of thousands of files, so setup must not
+ * scan it twice).
+ *
+ * `held` is everything it is holding — the partial library plus every part
+ * downloaded but not yet unpacked, whatever pack they are for. That is the space
+ * an abandoned setup keeps until the next attempt resumes it or it is discarded
+ * (see `discardStagedSetup`), so setup shows it and offers to clear it.
+ *
+ * `reusable` is the part of `held` a retry of `pack` would keep: its partial
+ * library plus its own parts, but only when the checkpoint on disk is for the
+ * same pack and version. Zero for a different pack's leftovers (which a retry
+ * deletes rather than reuses) and zero when no pack is given.
+ */
+export async function stagedLibrary(pack?: PackInfo | null): Promise<{ held: number; reusable: number }> {
+  const staging = libraryStagingDir();
+  const stagingBytes = dirBytes(staging);
+  const held = stagingBytes + libraryPartsBytes();
+  let reusable = 0;
+  if (pack) {
+    const marker = new File(staging.uri, 'pack.json');
+    let ours = false;
+    if (staging.exists && marker.exists) {
+      try {
+        const saved = JSON.parse(await marker.text());
+        ours = saved?.id === pack.id && saved?.version === pack.version;
+      } catch {
+        // not a readable checkpoint
+      }
+    }
+    if (ours) {
+      let parts = 0;
+      for (let i = 0; i < pack.parts.length; i++) {
+        parts += fileSize(fileAt(PARTS_DIR, `${pack.id}.${String(i).padStart(3, '0')}.part`));
+      }
+      reusable = stagingBytes + parts;
+    }
+  }
+  return { held, reusable };
+}
+
+/**
+ * Bytes an interrupted run of `pack` already holds and a retry would reuse: its
+ * partial library plus the parts downloaded but not yet freed. Zero for anything
+ * else — a different pack's leftovers are deleted, not reused — and zero when the
+ * pack has no checkpoint on disk yet.
+ */
+export async function stagedBytesFor(pack: PackInfo): Promise<number> {
+  return (await stagedLibrary(pack)).reusable;
+}
+
+/**
+ * Delete a half-finished library setup: its partial library and the parts it has
+ * downloaded. The installed library — a different folder — is left untouched; to
+ * remove that, use `removeLibrary`.
+ */
+export function discardStagedSetup(): void {
+  try {
+    const staging = libraryStagingDir();
+    if (staging.exists) staging.delete();
+  } catch {
+    // best effort
+  }
+  for (const f of libraryPartFiles()) deleteQuietly(f);
 }
 
 /**

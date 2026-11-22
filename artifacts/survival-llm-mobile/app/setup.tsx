@@ -2,13 +2,21 @@
  * First-run setup: pick the library and an AI model, one download that resumes
  * if it's interrupted — the desktop app's one-screen setup, mobile-sized.
  */
-import React, { useEffect, useMemo, useState } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { ActivityIndicator, Alert, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useColors } from '@/hooks/useColors';
 import { FALLBACK_PACKS, fetchPacks, MODELS, PackInfo } from '@/lib/catalog';
 import { availableDiskBytes, duration, gb, rate } from '@/lib/fsutil';
-import { Job, isCancellation, notEnoughSpace, setupSpaceNeeded, SPACE_MARGIN_BYTES, stagedBytesFor } from '@/lib/install';
+import {
+  discardStagedSetup,
+  Job,
+  isCancellation,
+  notEnoughSpace,
+  setupSpaceNeeded,
+  SPACE_MARGIN_BYTES,
+  stagedLibrary,
+} from '@/lib/install';
 import { backgroundDownloadsSupported } from '@/modules/foreground-service';
 import { useApp } from '@/lib/state';
 
@@ -118,6 +126,12 @@ export default function SetupScreen() {
   const [freeBytes, setFreeBytes] = useState<number | null>(null);
   // Bytes an interrupted attempt already holds and a retry would reuse.
   const [reclaimed, setReclaimed] = useState(0);
+  // Everything a half-finished setup is holding on disk, whatever pack it is for.
+  const [staged, setStaged] = useState(0);
+  const [discarding, setDiscarding] = useState(false);
+  // Bumped to re-read the staged figures and free space after a cancel, a
+  // discard, or any download finishing.
+  const [tick, setTick] = useState(0);
 
   useEffect(() => {
     fetchPacks().then(({ packs: live }) => setPacks(live)).catch(() => {});
@@ -152,19 +166,19 @@ export default function SetupScreen() {
     // A resumed attempt already holds part of the install; that space is reused,
     // so the figure above is only what is still missing.
     let alive = true;
-    if (needLibrary && pack) {
-      stagedBytesFor(pack)
-        .then((n) => {
-          if (alive) setReclaimed(n);
-        })
-        .catch(() => {});
-    } else {
-      setReclaimed(0);
-    }
+    // One walk of the (large) partial library gives both figures: what is held
+    // on disk, and how much of it a retry of this pack would reuse.
+    stagedLibrary(needLibrary ? pack : null)
+      .then(({ held, reusable }) => {
+        if (!alive) return;
+        setStaged(held);
+        setReclaimed(reusable);
+      })
+      .catch(() => {});
     return () => {
       alive = false;
     };
-  }, [pack, packId, modelKey, needLibrary, needModel]);
+  }, [pack, packId, modelKey, needLibrary, needModel, running, tick]);
   const spaceProblem = notEnoughSpace(needed, freeBytes);
 
   const canStart =
@@ -189,6 +203,32 @@ export default function SetupScreen() {
       setStarting(false);
     }
   };
+
+  // Abandoning a half-finished setup leaves its partial library and parts on
+  // disk. Offer to clear them, then re-read the phone's free space so the figure
+  // it shows reflects what was given back.
+  const discard = useCallback(() => {
+    const run = () => {
+      setDiscarding(true);
+      try {
+        discardStagedSetup();
+      } finally {
+        setDiscarding(false);
+        setTick((n) => n + 1);
+        // Android's storage accounting can lag the moment a file is deleted;
+        // read again shortly after so the freed space shows.
+        setTimeout(() => setFreeBytes(availableDiskBytes()), 1500);
+      }
+    };
+    if (Platform.OS === 'web') {
+      run(); // Alert.alert is a no-op on web previews
+      return;
+    }
+    Alert.alert('Discard the unfinished setup?', 'It will be downloaded again next time you start.', [
+      { text: 'Keep it', style: 'cancel' },
+      { text: 'Discard', style: 'destructive', onPress: run },
+    ]);
+  }, []);
 
   return (
     <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }} style={{ backgroundColor: colors.background }}>
@@ -269,6 +309,26 @@ export default function SetupScreen() {
       ))}
       {!!startError && <Text style={{ color: colors.destructive, marginTop: 12, lineHeight: 20 }}>{startError}</Text>}
 
+      {staged > 0 && !running && (
+        <View style={[styles.leftover, { backgroundColor: colors.card, borderColor: colors.border }]}>
+          <Text style={{ color: colors.text, fontSize: 13.5, lineHeight: 19 }}>
+            An unfinished setup is holding about {gb(staged)} on this phone. Keep it to resume next time, or discard
+            it to free the space now.
+          </Text>
+          <Pressable
+            onPress={discard}
+            disabled={discarding}
+            style={[styles.discard, { borderColor: colors.destructive }]}
+          >
+            {discarding ? (
+              <ActivityIndicator color={colors.destructive} />
+            ) : (
+              <Text style={{ color: colors.destructive, fontWeight: '600', fontSize: 13.5 }}>Discard it</Text>
+            )}
+          </Pressable>
+        </View>
+      )}
+
       {done ? (
         <View style={{ marginTop: 20 }}>
           <Text style={{ color: colors.ok, fontWeight: '700', fontSize: 16 }}>✓ Setup is done. Survival LLM now works without internet.</Text>
@@ -319,5 +379,7 @@ const styles = StyleSheet.create({
   urlInput: { borderWidth: 1, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, fontSize: 14 },
   progressTrack: { height: 8, borderRadius: 4, marginTop: 6, overflow: 'hidden' },
   progressFill: { height: 8, borderRadius: 4 },
+  leftover: { flexDirection: 'row', alignItems: 'center', gap: 12, borderWidth: 1, borderRadius: 12, padding: 14, marginTop: 16 },
+  discard: { borderWidth: 1, borderRadius: 9, paddingHorizontal: 14, paddingVertical: 8 },
   go: { marginTop: 20, borderRadius: 12, paddingVertical: 14, alignItems: 'center' },
 });
