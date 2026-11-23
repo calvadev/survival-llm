@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.6
+
+Setup is more reliable on phones with limited storage. Before starting a large
+download, the app checks that there is enough free space. Library parts are
+unpacked as they finish downloading and removed as they are no longer needed,
+so setup needs less temporary storage. Progress now stays forward-moving and
+shows the unpack stage directly, and cancelling setup cleans up its temporary
+files. Downloads also continue when the app is in the background or the screen
+is locked, with a progress notification.
+
 ## 0.1.5
 
 Setup downloads keep going when the app is not on screen. While a model or
